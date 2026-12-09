@@ -17,6 +17,12 @@
   const STORAGE_TIME_KEY = "devilish_session_time";
   const STORAGE_LOCK_KEY = "devilish_session_locked";
 
+  // Gesture controls (Webcam + MediaPipe Hands)
+  const GESTURE_DEADZONE = 0.10;
+  const GESTURE_FULL = 0.30;
+  const GESTURE_TIMEOUT = 0.35;
+  const GESTURE_ALPHA = 0.4;
+
   // Player tuning
   const PW = 20.0;
   const PH = 28.0;
@@ -37,6 +43,10 @@
   const passcodeInput = document.getElementById("passcode-input");
   const unlockBtn = document.getElementById("unlock-btn");
   const lockError = document.getElementById("lock-error");
+  const camPreview = document.getElementById("cam-preview");
+  const camCtx = camPreview.getContext("2d");
+  const camBtn = document.getElementById("cam-btn");
+  const camVideo = document.getElementById("cam-video");
 
   let state = State.TITLE;
   let levelIdx = 0;
@@ -71,6 +81,20 @@
   let clock = 0.0;
   let taunt = "";
   let camOff = { x: 0, y: 0 };
+
+  let gEnabled = false;
+  let gCamActive = false;
+  let gCamStarting = false;
+  let gHand = false;
+  let gX = 0.5;
+  let gCenter = 0.5;
+  let gPalm = false;
+  let gPrevPalm = false;
+  let gAge = 999.0;
+  let gPalmStreak = 0;
+  let gSmoothedX = null;
+  let mpHands = null;
+  let camStream = null;
 
   let parts = [];
   let embers = [];
@@ -460,9 +484,241 @@
   });
 
   // --------------------------------------------------------------------------
+  // Hand Cam (Browser MediaPipe Hands)
+  // --------------------------------------------------------------------------
+  const FINGER_PAIRS = [[8, 6], [12, 10], [16, 14], [20, 18]];
+  const HAND_CONNECTIONS = [
+    [0, 1], [1, 2], [2, 3], [3, 4],
+    [0, 5], [5, 6], [6, 7], [7, 8],
+    [5, 9], [9, 10], [10, 11], [11, 12],
+    [9, 13], [13, 14], [14, 15], [15, 16],
+    [13, 17], [17, 18], [18, 19], [19, 20],
+    [0, 17],
+  ];
+
+  function lmDist(a, b) {
+    return Math.hypot(a.x - b.x, a.y - b.y);
+  }
+
+  function isOpenPalm(lms) {
+    const wrist = lms[0];
+    for (const [tipIdx, pipIdx] of FINGER_PAIRS) {
+      if (lmDist(wrist, lms[tipIdx]) <= lmDist(wrist, lms[pipIdx]) * 1.1) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function drawCamPreview(lms) {
+    const pw = camPreview.width;
+    const ph = camPreview.height;
+    camCtx.save();
+    camCtx.translate(pw, 0);
+    camCtx.scale(-1, 1);
+    camCtx.drawImage(camVideo, 0, 0, pw, ph);
+    camCtx.restore();
+
+    const dzL = (0.5 - GESTURE_DEADZONE) * pw;
+    const dzR = (0.5 + GESTURE_DEADZONE) * pw;
+    camCtx.strokeStyle = "rgba(180, 180, 220, 0.35)";
+    camCtx.lineWidth = 1;
+    camCtx.strokeRect(dzL, 0, dzR - dzL, ph);
+    camCtx.beginPath();
+    camCtx.moveTo(pw * 0.5, 0);
+    camCtx.lineTo(pw * 0.5, ph);
+    camCtx.stroke();
+
+    if (lms) {
+      const pts = lms.map((lm) => [(1.0 - lm.x) * pw, lm.y * ph]);
+      camCtx.strokeStyle = "rgba(180, 120, 255, 0.85)";
+      camCtx.lineWidth = 1.5;
+      for (const [a, b] of HAND_CONNECTIONS) {
+        camCtx.beginPath();
+        camCtx.moveTo(pts[a][0], pts[a][1]);
+        camCtx.lineTo(pts[b][0], pts[b][1]);
+        camCtx.stroke();
+      }
+      for (let i = 0; i < pts.length; i++) {
+        camCtx.fillStyle = i === 9 ? "#00ffb4" : "#ffdcb4";
+        camCtx.beginPath();
+        camCtx.arc(pts[i][0], pts[i][1], i === 9 ? 3.5 : 2, 0, Math.PI * 2);
+        camCtx.fill();
+      }
+    }
+
+    let label = "NO HAND";
+    let col = "#ff5a5a";
+    if (lms) {
+      if (gPalm) {
+        label = "PALM - JUMP";
+        col = "#50ff78";
+      } else if (gX < gCenter - GESTURE_DEADZONE) {
+        label = "LEFT";
+        col = "#ffc850";
+      } else if (gX > gCenter + GESTURE_DEADZONE) {
+        label = "RIGHT";
+        col = "#ffc850";
+      } else {
+        label = "CENTER";
+        col = "#dce0ff";
+      }
+    }
+    camCtx.font = "bold 11px system-ui, sans-serif";
+    camCtx.fillStyle = "rgba(0,0,0,0.6)";
+    camCtx.fillText(label, 7, 16);
+    camCtx.fillStyle = col;
+    camCtx.fillText(label, 6, 15);
+  }
+
+  function onHandResults(results) {
+    const lms = results && results.multiHandLandmarks && results.multiHandLandmarks[0];
+    gAge = 0.0;
+    if (lms) {
+      const rawX = 1.0 - lms[9].x;
+      gSmoothedX = gSmoothedX === null ? rawX : GESTURE_ALPHA * rawX + (1.0 - GESTURE_ALPHA) * gSmoothedX;
+      gX = clamp(gSmoothedX, 0.0, 1.0);
+      gHand = true;
+
+      const rawPalm = isOpenPalm(lms);
+      if (rawPalm !== gPalm) {
+        gPalmStreak += 1;
+        if (gPalmStreak >= 2) {
+          gPalm = rawPalm;
+          gPalmStreak = 0;
+        }
+      } else {
+        gPalmStreak = 0;
+      }
+    } else {
+      gHand = false;
+      gSmoothedX = null;
+      gPalm = false;
+      gPalmStreak = 0;
+    }
+
+    if (gCamActive) {
+      drawCamPreview(lms || null);
+    }
+  }
+
+  async function startHandCam() {
+    if (gCamActive || gCamStarting) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      camBtn.textContent = "No Camera API";
+      return;
+    }
+    if (typeof window.Hands !== "function") {
+      camBtn.textContent = "MediaPipe Unavailable";
+      return;
+    }
+    gCamStarting = true;
+    camBtn.textContent = "Starting Cam...";
+    try {
+      camStream = await navigator.mediaDevices.getUserMedia({
+        video: { width: 640, height: 480, facingMode: "user" },
+        audio: false,
+      });
+      camVideo.srcObject = camStream;
+      await camVideo.play();
+
+      mpHands = new window.Hands({
+        locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`,
+      });
+      mpHands.setOptions({
+        maxNumHands: 1,
+        modelComplexity: 0,
+        minDetectionConfidence: 0.6,
+        minTrackingConfidence: 0.6,
+      });
+      mpHands.onResults(onHandResults);
+
+      gCamActive = true;
+      gEnabled = true;
+      camPreview.classList.add("active");
+      camBtn.textContent = "Hand Cam: ON (G)";
+
+      const pumpFrame = async () => {
+        if (!gCamActive) return;
+        if (gEnabled && camVideo.readyState >= 2) {
+          try {
+            await mpHands.send({ image: camVideo });
+          } catch (_) {
+            // Ignore transient frame errors
+          }
+        }
+        requestAnimationFrame(pumpFrame);
+      };
+      requestAnimationFrame(pumpFrame);
+    } catch (_) {
+      camBtn.textContent = "Cam Denied / Unavailable";
+      gEnabled = false;
+      gCamActive = false;
+    } finally {
+      gCamStarting = false;
+    }
+  }
+
+  function toggleHandCam() {
+    if (!gCamActive) {
+      startHandCam();
+      return;
+    }
+    gEnabled = !gEnabled;
+    if (gEnabled) {
+      camPreview.classList.add("active");
+      camBtn.textContent = "Hand Cam: ON (G)";
+    } else {
+      camPreview.classList.remove("active");
+      camBtn.textContent = "Hand Cam: OFF (G)";
+      gHand = false;
+      gPalm = false;
+      gPrevPalm = false;
+    }
+  }
+
+  camBtn.addEventListener("click", () => {
+    ensureAudio();
+    toggleHandCam();
+    camBtn.blur();
+  });
+
+  function pollGesture(dt) {
+    if (!gEnabled || !gCamActive || isLocked) {
+      gHand = false;
+      gPalm = false;
+      gPrevPalm = false;
+      return;
+    }
+    gAge += dt;
+    if (gAge > GESTURE_TIMEOUT || !gHand) {
+      gHand = false;
+      gPalm = false;
+      gPrevPalm = false;
+      return;
+    }
+    if (gPalm && !gPrevPalm) {
+      pressJump();
+    }
+    gPrevPalm = gPalm;
+  }
+
+  // --------------------------------------------------------------------------
   // Input
   // --------------------------------------------------------------------------
   const keys = new Set();
+
+  function pressJump() {
+    if (state === State.TITLE || state === State.END) {
+      deaths = 0;
+      totalTime = 0.0;
+      levelIdx = 0;
+      loadLevel(0);
+      beginPlay();
+    } else {
+      jumpBuf = 0.12;
+    }
+  }
 
   window.addEventListener("keydown", (e) => {
     if (isLocked) return;
@@ -474,10 +730,18 @@
     keys.add(e.code);
 
     const isJump = e.code === "Space" || e.code === "ArrowUp" || e.code === "KeyW" || e.code === "KeyZ";
-    if (isJump) jumpBuf = 0.12;
+    if (isJump) {
+      pressJump();
+    } else if (e.code === "KeyG") {
+      toggleHandCam();
+      return;
+    } else if (e.code === "KeyC") {
+      gCenter = gX;
+      return;
+    }
 
     if (state === State.TITLE || state === State.END) {
-      if (e.code === "Space" || e.code === "Enter") {
+      if (e.code === "Enter") {
         deaths = 0;
         totalTime = 0.0;
         levelIdx = 0;
@@ -573,7 +837,16 @@
     let dir = 0.0;
     if (keys.has("ArrowLeft") || keys.has("KeyA")) dir -= 1.0;
     if (keys.has("ArrowRight") || keys.has("KeyD")) dir += 1.0;
-    const held = keys.has("Space") || keys.has("ArrowUp") || keys.has("KeyW") || keys.has("KeyZ");
+    if (dir === 0.0 && gEnabled && gHand) {
+      const off = gX - gCenter;
+      const mag = Math.abs(off);
+      if (mag > GESTURE_DEADZONE) {
+        const norm = clamp((mag - GESTURE_DEADZONE) / (GESTURE_FULL - GESTURE_DEADZONE), 0.0, 1.0);
+        dir = Math.sign(off) * norm;
+      }
+    }
+    const held = keys.has("Space") || keys.has("ArrowUp") || keys.has("KeyW") || keys.has("KeyZ")
+      || (gEnabled && gHand && gPalm);
 
     if (dir !== 0.0) face = dir > 0.0 ? 1 : -1;
     let acc = onGround ? ACC_G : ACC_A;
@@ -1248,6 +1521,42 @@
     drawText(fmtTime(Math.ceil(remaining)), 0, 19, 16, timeCol, "center", W);
     drawText(`DEATHS: ${deaths}`, 0, 19, 16, [1, 0.45, 0.5], "right", W - 14.0);
 
+    let gLabel = "HAND: OFF";
+    let gCol = [0.6, 0.6, 0.65];
+    if (gEnabled) {
+      if (gHand) {
+        gLabel = "HAND: ON";
+        gCol = [0.35, 0.95, 0.45];
+      } else {
+        gLabel = "HAND: LOST";
+        gCol = [1.0, 0.35, 0.4];
+      }
+    }
+    drawText(gLabel, 14, 44, 13, gCol);
+    const barX = 112.0;
+    const barY = 37.0;
+    const barW = 90.0;
+    ctx.fillStyle = rgba(0, 0, 0, 0.55);
+    ctx.fillRect(barX, barY, barW, 6);
+    ctx.strokeStyle = rgba(1, 1, 1, 0.35);
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.moveTo(barX + barW * 0.5, barY - 1);
+    ctx.lineTo(barX + barW * 0.5, barY + 7);
+    ctx.stroke();
+    if (gEnabled && gHand) {
+      const normOff = clamp((gX - gCenter) / GESTURE_FULL, -1.0, 1.0);
+      const mx = barX + barW * 0.5 + normOff * (barW * 0.5 - 3.0);
+      ctx.fillStyle = rgba(gCol[0], gCol[1], gCol[2]);
+      ctx.fillRect(mx - 2.0, barY - 1.0, 4.0, 8.0);
+    }
+    ctx.fillStyle = (gEnabled && gHand && gPalm)
+      ? rgba(0.35, 0.95, 0.45)
+      : rgba(0.35, 0.35, 0.4, 0.6);
+    ctx.beginPath();
+    ctx.arc(barX + barW + 12.0, barY + 3.0, 4.0, 0, Math.PI * 2);
+    ctx.fill();
+
     if (bannerT > 0.0 && state === State.PLAY) {
       const a = Math.min(clamp(bannerT / 0.6, 0.0, 1.0), clamp((2.6 - bannerT) / 0.3, 0.0, 1.0));
       drawText(`LEVEL ${levelIdx + 1}`, 0, 120, 22, [1, 0.6, 0.6, a], "center", W);
@@ -1255,7 +1564,7 @@
       drawText(level.sub, 0, 205, 22, [0.9, 0.8, 1, a], "center", W);
     }
     if (levelIdx === 0 && levelTime < 8.0 && state === State.PLAY) {
-      drawText("Arrows / WASD: move     SPACE: jump     R: restart", 0, 500, 18, [1, 1, 1, 0.6], "center", W);
+      drawText("Arrows / WASD: move     SPACE: jump     R: restart     G: hand cam     C: recenter", 0, 500, 18, [1, 1, 1, 0.6], "center", W);
     }
     if (state === State.DEAD) {
       const a2 = clamp(stateT * 6.0, 0.0, 1.0);
@@ -1303,7 +1612,8 @@
     if (clock % 1.2 < 0.8) {
       drawText("Press SPACE to start", 0, 560, 30, [1, 1, 1], "center", W);
     }
-    drawText("Arrows / WASD: move     SPACE: jump     R: restart", 0, 620, 18, [1, 1, 1, 0.6], "center", W);
+    drawText("Arrows / WASD: move     SPACE: jump     R: restart     G: hand cam     C: recenter", 0, 620, 18, [1, 1, 1, 0.6], "center", W);
+    drawText("Press G or click Enable Hand Cam: move hand left/right to run, open palm to jump", 0, 650, 15, [0.85, 0.78, 1.0, 0.75], "center", W);
   }
 
   function drawEnd() {
@@ -1356,6 +1666,7 @@
     lastTs = ts;
     const dt = Math.min(Math.max(rawDt, 0), 1.0 / 30.0);
 
+    pollGesture(dt);
     clock += dt;
     updateEmbers(dt);
     updateParticles(dt);

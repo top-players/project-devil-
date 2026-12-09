@@ -105,11 +105,55 @@
       min-height: 18px;
       margin-top: 10px;
     }
+    #cam-panel {
+      position: absolute;
+      right: 12px;
+      bottom: 12px;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 6px;
+      z-index: 5;
+      pointer-events: auto;
+    }
+    #cam-preview {
+      display: none;
+      width: 176px;
+      height: 132px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      background: #090411;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
+    }
+    #cam-preview.active {
+      display: block;
+    }
+    #cam-btn {
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 700;
+      border-radius: 5px;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      background: rgba(20, 10, 36, 0.85);
+      color: #e8dcff;
+      cursor: pointer;
+    }
+    #cam-btn:hover {
+      background: rgba(45, 22, 76, 0.95);
+    }
+    #cam-video {
+      display: none;
+    }
   </style>
 </head>
 <body>
   <div id="stage">
     <canvas id="game" width="1280" height="704"></canvas>
+    <div id="cam-panel">
+      <canvas id="cam-preview" width="176" height="132"></canvas>
+      <button id="cam-btn" type="button">Enable Hand Cam (G)</button>
+    </div>
+    <video id="cam-video" playsinline muted></video>
     <div id="lock-overlay" role="dialog" aria-modal="true" aria-labelledby="lock-title">
       <div class="lock-box">
         <h2 id="lock-title">TIME LIMIT REACHED</h2>
@@ -120,6 +164,7 @@
       </div>
     </div>
   </div>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
   <script src="game.js"></script>
 </body>
 </html>
