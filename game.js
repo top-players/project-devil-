@@ -12,6 +12,10 @@
   const W = 1280.0;
   const H = 704.0;
   const LEVEL_COUNT = 8;
+  const TIME_LIMIT = 600.0; // 10 minutes
+  const PASSCODE = "1000";
+  const STORAGE_TIME_KEY = "devilish_session_time";
+  const STORAGE_LOCK_KEY = "devilish_session_locked";
 
   // Player tuning
   const PW = 20.0;
@@ -29,6 +33,10 @@
 
   const canvas = document.getElementById("game");
   const ctx = canvas.getContext("2d");
+  const lockOverlay = document.getElementById("lock-overlay");
+  const passcodeInput = document.getElementById("passcode-input");
+  const unlockBtn = document.getElementById("unlock-btn");
+  const lockError = document.getElementById("lock-error");
 
   let state = State.TITLE;
   let levelIdx = 0;
@@ -52,6 +60,8 @@
 
   let deaths = 0;
   let totalTime = 0.0;
+  let limitTime = Number(localStorage.getItem(STORAGE_TIME_KEY)) || 0.0;
+  let isLocked = localStorage.getItem(STORAGE_LOCK_KEY) === "1" || limitTime >= TIME_LIMIT;
   let levelTime = 0.0;
   let shake = 0.0;
   let flash = 0.0;
@@ -410,11 +420,52 @@
   }
 
   // --------------------------------------------------------------------------
+  // 10-Minute Lock & Passcode Unlock
+  // --------------------------------------------------------------------------
+  function lockGame() {
+    isLocked = true;
+    limitTime = TIME_LIMIT;
+    keys.clear();
+    localStorage.setItem(STORAGE_TIME_KEY, String(limitTime));
+    localStorage.setItem(STORAGE_LOCK_KEY, "1");
+    lockError.textContent = "";
+    passcodeInput.value = "";
+    lockOverlay.classList.add("active");
+    setTimeout(() => passcodeInput.focus(), 0);
+  }
+
+  function tryUnlock() {
+    if (passcodeInput.value.trim() === PASSCODE) {
+      isLocked = false;
+      limitTime = 0.0;
+      localStorage.setItem(STORAGE_TIME_KEY, "0");
+      localStorage.setItem(STORAGE_LOCK_KEY, "0");
+      lockError.textContent = "";
+      passcodeInput.value = "";
+      lockOverlay.classList.remove("active");
+      canvas.focus();
+    } else {
+      lockError.textContent = "Incorrect passcode.";
+      passcodeInput.value = "";
+      passcodeInput.focus();
+    }
+  }
+
+  unlockBtn.addEventListener("click", tryUnlock);
+  passcodeInput.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter") {
+      tryUnlock();
+    }
+  });
+
+  // --------------------------------------------------------------------------
   // Input
   // --------------------------------------------------------------------------
   const keys = new Set();
 
   window.addEventListener("keydown", (e) => {
+    if (isLocked) return;
     if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].includes(e.code)) {
       e.preventDefault();
     }
@@ -1192,7 +1243,9 @@
     ctx.fillRect(0, 0, W, 26);
 
     drawText(`LEVEL ${levelIdx + 1}/${LEVEL_COUNT}  -  ${level.name}`, 14, 19, 16, [1, 0.8, 0.85]);
-    drawText(fmtTime(totalTime), 0, 19, 16, [0.9, 0.9, 1.0], "center", W);
+    const remaining = Math.max(0.0, TIME_LIMIT - limitTime);
+    const timeCol = remaining <= 60.0 ? [1, 0.4, 0.4] : [0.9, 0.9, 1.0];
+    drawText(`${fmtTime(totalTime)}   |   LIMIT ${fmtTime(remaining)}`, 0, 19, 16, timeCol, "center", W);
     drawText(`DEATHS: ${deaths}`, 0, 19, 16, [1, 0.45, 0.5], "right", W - 14.0);
 
     if (bannerT > 0.0 && state === State.PLAY) {
@@ -1317,25 +1370,36 @@
       else springAnim.set(k, nv);
     }
 
-    if (state === State.PLAY) {
-      levelTime += dt;
-      totalTime += dt;
-      updatePlayer(dt);
-      updateWorld(dt);
-      if (state === State.PLAY) {
-        checkHazards();
+    if (!isLocked) {
+      if (state === State.PLAY || state === State.DEAD || state === State.WON) {
+        limitTime += dt;
+        localStorage.setItem(STORAGE_TIME_KEY, limitTime.toFixed(2));
+        if (limitTime >= TIME_LIMIT) {
+          lockGame();
+        }
       }
-    } else if (state === State.DEAD) {
-      stateT += dt;
-      updateWorld(dt);
-      if (stateT > 0.85) {
-        loadLevel(levelIdx, true);
-        beginPlay();
-      }
-    } else if (state === State.WON) {
-      stateT += dt;
-      if (stateT >= 0.9) {
-        nextLevel();
+      if (!isLocked) {
+        if (state === State.PLAY) {
+          levelTime += dt;
+          totalTime += dt;
+          updatePlayer(dt);
+          updateWorld(dt);
+          if (state === State.PLAY) {
+            checkHazards();
+          }
+        } else if (state === State.DEAD) {
+          stateT += dt;
+          updateWorld(dt);
+          if (stateT > 0.85) {
+            loadLevel(levelIdx, true);
+            beginPlay();
+          }
+        } else if (state === State.WON) {
+          stateT += dt;
+          if (stateT >= 0.9) {
+            nextLevel();
+          }
+        }
       }
     }
 
@@ -1355,5 +1419,8 @@
   }
   loadLevel(0);
   state = State.TITLE;
+  if (isLocked) {
+    lockGame();
+  }
   requestAnimationFrame(tick);
 })();
