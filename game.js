@@ -93,8 +93,16 @@
   let gAge = 999.0;
   let gPalmStreak = 0;
   let gSmoothedX = null;
+  let gLastLms = null;
+  let gInFlight = false;
+  let gSendStartedAt = 0;
+  let gLastVideoTime = -1;
   let mpHands = null;
   let camStream = null;
+  const camProcCanvas = document.createElement("canvas");
+  camProcCanvas.width = 320;
+  camProcCanvas.height = 240;
+  const camProcCtx = camProcCanvas.getContext("2d");
 
   let parts = [];
   let embers = [];
@@ -572,7 +580,9 @@
   }
 
   function onHandResults(results) {
+    gInFlight = false;
     const lms = results && results.multiHandLandmarks && results.multiHandLandmarks[0];
+    gLastLms = lms || null;
     gAge = 0.0;
     if (lms) {
       const rawX = 1.0 - lms[9].x;
@@ -596,9 +606,35 @@
       gPalm = false;
       gPalmStreak = 0;
     }
+  }
 
-    if (gCamActive) {
-      drawCamPreview(lms || null);
+  function pumpCamFrame() {
+    if (!gCamActive) return;
+    requestAnimationFrame(pumpCamFrame);
+
+    if (!gEnabled) return;
+
+    if (camVideo.paused && camStream && camStream.active) {
+      camVideo.play().catch(() => {});
+    }
+
+    if (camVideo.readyState >= 2) {
+      drawCamPreview(gLastLms);
+
+      const now = performance.now();
+      if (gInFlight && now - gSendStartedAt > 1500) {
+        gInFlight = false;
+      }
+
+      if (!gInFlight && camVideo.currentTime !== gLastVideoTime) {
+        gLastVideoTime = camVideo.currentTime;
+        gInFlight = true;
+        gSendStartedAt = now;
+        camProcCtx.drawImage(camVideo, 0, 0, camProcCanvas.width, camProcCanvas.height);
+        mpHands.send({ image: camProcCanvas }).catch(() => {
+          gInFlight = false;
+        });
+      }
     }
   }
 
@@ -619,6 +655,19 @@
         video: { width: 640, height: 480, facingMode: "user" },
         audio: false,
       });
+      const track = camStream.getVideoTracks()[0];
+      if (track) {
+        track.onended = () => {
+          gCamActive = false;
+          gEnabled = false;
+          gHand = false;
+          gPalm = false;
+          gPrevPalm = false;
+          gInFlight = false;
+          camPreview.classList.remove("active");
+          camBtn.textContent = "Enable Hand Cam (G)";
+        };
+      }
       camVideo.srcObject = camStream;
       await camVideo.play();
 
@@ -635,21 +684,11 @@
 
       gCamActive = true;
       gEnabled = true;
+      gInFlight = false;
+      gLastVideoTime = -1;
       camPreview.classList.add("active");
       camBtn.textContent = "Hand Cam: ON (G)";
-
-      const pumpFrame = async () => {
-        if (!gCamActive) return;
-        if (gEnabled && camVideo.readyState >= 2) {
-          try {
-            await mpHands.send({ image: camVideo });
-          } catch (_) {
-            // Ignore transient frame errors
-          }
-        }
-        requestAnimationFrame(pumpFrame);
-      };
-      requestAnimationFrame(pumpFrame);
+      requestAnimationFrame(pumpCamFrame);
     } catch (_) {
       camBtn.textContent = "Cam Denied / Unavailable";
       gEnabled = false;
