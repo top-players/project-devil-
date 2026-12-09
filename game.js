@@ -1245,7 +1245,7 @@
     drawText(`LEVEL ${levelIdx + 1}/${LEVEL_COUNT}  -  ${level.name}`, 14, 19, 16, [1, 0.8, 0.85]);
     const remaining = Math.max(0.0, TIME_LIMIT - limitTime);
     const timeCol = remaining <= 60.0 ? [1, 0.4, 0.4] : [0.9, 0.9, 1.0];
-    drawText(`${fmtTime(totalTime)}   |   LIMIT ${fmtTime(remaining)}`, 0, 19, 16, timeCol, "center", W);
+    drawText(fmtTime(Math.ceil(remaining)), 0, 19, 16, timeCol, "center", W);
     drawText(`DEATHS: ${deaths}`, 0, 19, 16, [1, 0.45, 0.5], "right", W - 14.0);
 
     if (bannerT > 0.0 && state === State.PLAY) {
