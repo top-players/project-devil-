@@ -268,8 +268,8 @@
     const g = blankGrid();
     rectTile(g, "#", 0, 20, 40, 2);
     rectTile(g, "#", 7, 14, 25, 1);
-    for (const x of [10, 14, 19, 25, 29]) g[15][x] = "d";
-    rectTile(g, "^", 22, 19, 2);
+    for (const x of [12, 21, 30]) g[15][x] = "d";
+    rectTile(g, "^", 26, 19, 1);
     rectTile(g, "E", 37, 19);
     return {
       name: "Look Up",
