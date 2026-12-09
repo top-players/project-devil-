@@ -17,10 +17,10 @@
   const STORAGE_TIME_KEY = "devilish_session_time";
   const STORAGE_LOCK_KEY = "devilish_session_locked";
 
-  // Gesture controls (Webcam + MediaPipe Hands)
+  // Gesture controls (Webcam + MediaPipe HandLandmarker)
   const GESTURE_DEADZONE = 0.10;
   const GESTURE_FULL = 0.30;
-  const GESTURE_TIMEOUT = 0.35;
+  const GESTURE_TIMEOUT = 0.65;
   const GESTURE_ALPHA = 0.4;
 
   // Player tuning
@@ -94,10 +94,16 @@
   let gPalmStreak = 0;
   let gSmoothedX = null;
   let gLastLms = null;
-  let gInFlight = false;
-  let gSendStartedAt = 0;
   let gLastVideoTime = -1;
-  let mpHands = null;
+  let gLastFrameAdvanceAt = 0;
+  let gLastDetectAt = 0;
+  let gLastDetectTs = 0;
+  let gDetectErrors = 0;
+  let gRecreatingLandmarker = false;
+  let gRestartingCam = false;
+  let handLandmarker = null;
+  let visionFileset = null;
+  let visionModule = null;
   let camStream = null;
   const camProcCanvas = document.createElement("canvas");
   camProcCanvas.width = 320;
@@ -268,8 +274,8 @@
     const g = blankGrid();
     rectTile(g, "#", 0, 20, 40, 2);
     rectTile(g, "#", 7, 14, 25, 1);
-    for (const x of [12, 21, 30]) g[15][x] = "d";
-    rectTile(g, "^", 26, 19, 1);
+    for (const x of [10, 14, 19, 25, 29]) g[15][x] = "d";
+    rectTile(g, "^", 22, 19, 2);
     rectTile(g, "E", 37, 19);
     return {
       name: "Look Up",
@@ -579,9 +585,7 @@
     camCtx.fillText(label, 6, 15);
   }
 
-  function onHandResults(results) {
-    gInFlight = false;
-    const lms = results && results.multiHandLandmarks && results.multiHandLandmarks[0];
+  function processLandmarks(lms) {
     gLastLms = lms || null;
     gAge = 0.0;
     if (lms) {
@@ -608,12 +612,103 @@
     }
   }
 
+  async function initLandmarker() {
+    if (!visionModule) {
+      visionModule = await import("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs");
+    }
+    if (!visionFileset) {
+      visionFileset = await visionModule.FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+      );
+    }
+    if (handLandmarker) {
+      try {
+        handLandmarker.close();
+      } catch (_) {}
+      handLandmarker = null;
+    }
+    const modelUrl =
+      "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+    const baseOpts = {
+      runningMode: "VIDEO",
+      numHands: 1,
+      minHandDetectionConfidence: 0.55,
+      minHandPresenceConfidence: 0.55,
+      minTrackingConfidence: 0.55,
+    };
+    try {
+      handLandmarker = await visionModule.HandLandmarker.createFromOptions(visionFileset, {
+        ...baseOpts,
+        baseOptions: { modelAssetPath: modelUrl, delegate: "GPU" },
+      });
+    } catch (_) {
+      handLandmarker = await visionModule.HandLandmarker.createFromOptions(visionFileset, {
+        ...baseOpts,
+        baseOptions: { modelAssetPath: modelUrl, delegate: "CPU" },
+      });
+    }
+  }
+
+  async function openCameraStream() {
+    if (camStream) {
+      for (const t of camStream.getTracks()) t.stop();
+      camStream = null;
+    }
+    camStream = await navigator.mediaDevices.getUserMedia({
+      video: { width: 640, height: 480, facingMode: "user" },
+      audio: false,
+    });
+    const track = camStream.getVideoTracks()[0];
+    if (track) {
+      track.onended = () => {
+        if (!gCamActive || gRestartingCam) return;
+        restartCameraStream();
+      };
+    }
+    camVideo.srcObject = camStream;
+    await camVideo.play();
+    gLastVideoTime = -1;
+    gLastFrameAdvanceAt = performance.now();
+  }
+
+  async function restartCameraStream() {
+    if (gRestartingCam || !gCamActive) return;
+    gRestartingCam = true;
+    try {
+      await openCameraStream();
+    } catch (_) {
+      gCamActive = false;
+      gEnabled = false;
+      gHand = false;
+      gPalm = false;
+      gPrevPalm = false;
+      camPreview.classList.remove("active");
+      camBtn.textContent = "Cam Lost - Click (G)";
+    } finally {
+      gRestartingCam = false;
+    }
+  }
+
+  async function recreateLandmarker() {
+    if (gRecreatingLandmarker) return;
+    gRecreatingLandmarker = true;
+    try {
+      await initLandmarker();
+      gDetectErrors = 0;
+    } catch (_) {
+      // Retry on next failure cycle
+    } finally {
+      gRecreatingLandmarker = false;
+    }
+  }
+
   function pumpCamFrame() {
     if (!gCamActive) return;
     requestAnimationFrame(pumpCamFrame);
 
     if (!gEnabled) return;
 
+    const now = performance.now();
     if (camVideo.paused && camStream && camStream.active) {
       camVideo.play().catch(() => {});
     }
@@ -621,19 +716,30 @@
     if (camVideo.readyState >= 2) {
       drawCamPreview(gLastLms);
 
-      const now = performance.now();
-      if (gInFlight && now - gSendStartedAt > 1500) {
-        gInFlight = false;
+      if (camVideo.currentTime !== gLastVideoTime) {
+        gLastVideoTime = camVideo.currentTime;
+        gLastFrameAdvanceAt = now;
+      } else if (now - gLastFrameAdvanceAt > 3000 && !gRestartingCam) {
+        restartCameraStream();
+        return;
       }
 
-      if (!gInFlight && camVideo.currentTime !== gLastVideoTime) {
-        gLastVideoTime = camVideo.currentTime;
-        gInFlight = true;
-        gSendStartedAt = now;
-        camProcCtx.drawImage(camVideo, 0, 0, camProcCanvas.width, camProcCanvas.height);
-        mpHands.send({ image: camProcCanvas }).catch(() => {
-          gInFlight = false;
-        });
+      if (handLandmarker && !gRecreatingLandmarker && now - gLastDetectAt >= 33) {
+        gLastDetectAt = now;
+        const detectTs = Math.max(gLastDetectTs + 1, Math.floor(now));
+        gLastDetectTs = detectTs;
+        try {
+          camProcCtx.drawImage(camVideo, 0, 0, camProcCanvas.width, camProcCanvas.height);
+          const res = handLandmarker.detectForVideo(camProcCanvas, detectTs);
+          gDetectErrors = 0;
+          const lms = res && res.landmarks && res.landmarks[0];
+          processLandmarks(lms || null);
+        } catch (_) {
+          gDetectErrors += 1;
+          if (gDetectErrors >= 5) {
+            recreateLandmarker();
+          }
+        }
       }
     }
   }
@@ -644,48 +750,16 @@
       camBtn.textContent = "No Camera API";
       return;
     }
-    if (typeof window.Hands !== "function") {
-      camBtn.textContent = "MediaPipe Unavailable";
-      return;
-    }
     gCamStarting = true;
     camBtn.textContent = "Starting Cam...";
     try {
-      camStream = await navigator.mediaDevices.getUserMedia({
-        video: { width: 640, height: 480, facingMode: "user" },
-        audio: false,
-      });
-      const track = camStream.getVideoTracks()[0];
-      if (track) {
-        track.onended = () => {
-          gCamActive = false;
-          gEnabled = false;
-          gHand = false;
-          gPalm = false;
-          gPrevPalm = false;
-          gInFlight = false;
-          camPreview.classList.remove("active");
-          camBtn.textContent = "Enable Hand Cam (G)";
-        };
-      }
-      camVideo.srcObject = camStream;
-      await camVideo.play();
-
-      mpHands = new window.Hands({
-        locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`,
-      });
-      mpHands.setOptions({
-        maxNumHands: 1,
-        modelComplexity: 0,
-        minDetectionConfidence: 0.6,
-        minTrackingConfidence: 0.6,
-      });
-      mpHands.onResults(onHandResults);
+      await openCameraStream();
+      await initLandmarker();
 
       gCamActive = true;
       gEnabled = true;
-      gInFlight = false;
-      gLastVideoTime = -1;
+      gDetectErrors = 0;
+      gLastDetectAt = 0;
       camPreview.classList.add("active");
       camBtn.textContent = "Hand Cam: ON (G)";
       requestAnimationFrame(pumpCamFrame);
